@@ -8,6 +8,10 @@ import android.media.AudioTrack;
 import android.media.MediaRecorder;
 import android.util.Log;
 
+import io.github.jaredmdobson.concentus.OpusApplication;
+import io.github.jaredmdobson.concentus.OpusDecoder;
+import io.github.jaredmdobson.concentus.OpusEncoder;
+
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -27,14 +31,20 @@ public final class VoiceManager {
     private static final String TAG = "VoiceManager";
 
     private static final int SAMPLE_RATE = 48000;
+    private static final int CHANNELS = 1;
+    private static final int FRAME_SIZE = 960; // 20 ms at 48 kHz
     private static final int CHANNEL_IN = AudioFormat.CHANNEL_IN_MONO;
     private static final int CHANNEL_OUT = AudioFormat.CHANNEL_OUT_MONO;
     private static final int AUDIO_ENCODING = AudioFormat.ENCODING_PCM_16BIT;
 
-    // Mumble TCP control packet types
+    // Mumble TCP packet types
     private static final int MSG_VERSION = 0;
+    private static final int MSG_UDP_TUNNEL = 1;
     private static final int MSG_AUTHENTICATE = 2;
     private static final int MSG_PING = 3;
+
+    // Mumble Opus voice packet header: type 4 (Opus) << 5 | target 0 (normal talk)
+    private static final byte OPUS_HEADER_BYTE = (byte) (4 << 5);
 
     private static final AtomicBoolean isConnected = new AtomicBoolean(false);
     private static final AtomicBoolean isMuted = new AtomicBoolean(true);
@@ -49,6 +59,10 @@ public final class VoiceManager {
     private static DataOutputStream outStream;
     private static DataInputStream inStream;
     private static final Object sendLock = new Object();
+
+    private static OpusEncoder opusEncoder;
+    private static OpusDecoder opusDecoder;
+    private static long voiceSequence = 0;
 
     private VoiceManager() {
         // Prevent instantiation
@@ -84,6 +98,11 @@ public final class VoiceManager {
         }
 
         try {
+            opusEncoder = new OpusEncoder(SAMPLE_RATE, CHANNELS, OpusApplication.OPUS_APPLICATION_VOIP);
+            opusEncoder.setBitrate(24000);
+            opusDecoder = new OpusDecoder(SAMPLE_RATE, CHANNELS);
+            voiceSequence = 0;
+
             int minOutBuf = AudioTrack.getMinBufferSize(SAMPLE_RATE, CHANNEL_OUT, AUDIO_ENCODING);
             if (minOutBuf > 0) {
                 audioTrack = new AudioTrack.Builder()
@@ -96,7 +115,7 @@ public final class VoiceManager {
                                 .setSampleRate(SAMPLE_RATE)
                                 .setChannelMask(CHANNEL_OUT)
                                 .build())
-                        .setBufferSizeInBytes(minOutBuf * 2)
+                        .setBufferSizeInBytes(Math.max(minOutBuf * 2, FRAME_SIZE * 4))
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build();
                 audioTrack.play();
@@ -109,7 +128,7 @@ public final class VoiceManager {
                         SAMPLE_RATE,
                         CHANNEL_IN,
                         AUDIO_ENCODING,
-                        minInBuf * 2
+                        Math.max(minInBuf * 2, FRAME_SIZE * 4)
                 );
 
                 if (audioRecord.getState() == AudioRecord.STATE_INITIALIZED) {
@@ -130,16 +149,7 @@ public final class VoiceManager {
             networkThread.start();
 
             if (audioRecord != null) {
-                final int bufferSize = Math.max(minInBuf, 1920);
-                captureThread = new Thread(() -> {
-                    byte[] buffer = new byte[bufferSize];
-                    while (isConnected.get() && audioRecord != null) {
-                        int read = audioRecord.read(buffer, 0, buffer.length);
-                        if (read > 0 && !isMuted.get()) {
-                            // Opus-encoded Mumble UDP/TCP voice packet hook goes here
-                        }
-                    }
-                }, "VoiceCaptureThread");
+                captureThread = new Thread(VoiceManager::captureAndSendLoop, "VoiceCaptureThread");
                 captureThread.start();
             }
         } catch (SecurityException se) {
@@ -148,6 +158,78 @@ public final class VoiceManager {
         } catch (Throwable t) {
             Log.e(TAG, "Failed to initialize VoiceManager", t);
             disconnect();
+        }
+    }
+
+    private static void captureAndSendLoop() {
+        short[] pcmBuffer = new short[FRAME_SIZE];
+        byte[] opusBuffer = new byte[1275];
+
+        while (isConnected.get() && audioRecord != null) {
+            int read = audioRecord.read(pcmBuffer, 0, FRAME_SIZE);
+            if (read == FRAME_SIZE && !isMuted.get() && opusEncoder != null && outStream != null) {
+                try {
+                    int encodedLen = opusEncoder.encode(pcmBuffer, 0, FRAME_SIZE, opusBuffer, 0, opusBuffer.length);
+                    if (encodedLen > 0) {
+                        byte[] packet = buildOutgoingOpusPacket(opusBuffer, encodedLen);
+                        sendPacket(MSG_UDP_TUNNEL, packet);
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "Failed to encode/send voice packet: " + t.getMessage());
+                }
+            }
+        }
+    }
+
+    private static byte[] buildOutgoingOpusPacket(byte[] opusData, int opusLen) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(opusLen + 16);
+        // Header: Opus type (4) << 5 | target (0)
+        out.write(OPUS_HEADER_BYTE);
+        // Sequence number (Mumble varint)
+        writeMumbleVarint(out, voiceSequence++);
+        // Length of Opus payload (Mumble varint; bit 13 is terminator flag, 0 for continuous)
+        writeMumbleVarint(out, opusLen);
+        out.write(opusData, 0, opusLen);
+        return out.toByteArray();
+    }
+
+    private static void handleIncomingVoicePacket(byte[] payload) {
+        if (payload == null || payload.length < 4 || opusDecoder == null || audioTrack == null) {
+            return;
+        }
+        try {
+            int pos = 0;
+            int header = payload[pos++] & 0xFF;
+            int type = (header >> 5) & 0x07;
+            // Only decode Opus packets (type 4)
+            if (type != 4) {
+                return;
+            }
+
+            // Skip sender session ID varint
+            pos = skipMumbleVarint(payload, pos);
+            if (pos >= payload.length) return;
+
+            // Skip sequence number varint
+            pos = skipMumbleVarint(payload, pos);
+            if (pos >= payload.length) return;
+
+            // Read Opus length varint (lower 13 bits = length, bit 13 = terminator)
+            long[] lenResult = readMumbleVarint(payload, pos);
+            int opusLen = (int) (lenResult[0] & 0x1FFF);
+            pos = (int) lenResult[1];
+
+            if (opusLen <= 0 || pos + opusLen > payload.length) {
+                return;
+            }
+
+            short[] decodedPcm = new short[FRAME_SIZE];
+            int decodedSamples = opusDecoder.decode(payload, pos, opusLen, decodedPcm, 0, FRAME_SIZE, false);
+            if (decodedSamples > 0) {
+                audioTrack.write(decodedPcm, 0, decodedSamples);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to decode incoming voice packet: " + t.getMessage());
         }
     }
 
@@ -179,15 +261,10 @@ public final class VoiceManager {
             outStream = new DataOutputStream(socket.getOutputStream());
             inStream = new DataInputStream(socket.getInputStream());
 
-            // 1. Send Mumble Version packet (1.4.0)
             sendPacket(MSG_VERSION, buildVersionPayload());
-
-            // 2. Send Mumble Authenticate packet (username + password + Opus support)
             sendPacket(MSG_AUTHENTICATE, buildAuthenticatePayload(username, password));
-
             Log.i(TAG, "Mumble handshake sent for user=" + username);
 
-            // 3. Start 15-second Ping keepalive thread
             pingThread = new Thread(() -> {
                 while (isConnected.get() && !socket.isClosed()) {
                     try {
@@ -205,14 +282,15 @@ public final class VoiceManager {
             }, "VoicePingThread");
             pingThread.start();
 
-            // Read incoming Mumble control packets
             while (isConnected.get() && !socket.isClosed()) {
                 int msgType = inStream.readUnsignedShort();
                 int msgLen = inStream.readInt();
                 if (msgLen > 0 && msgLen < 1024 * 1024) {
                     byte[] payload = new byte[msgLen];
                     inStream.readFully(payload);
-                    Log.d(TAG, "Received Mumble packet type=" + msgType + " len=" + msgLen);
+                    if (msgType == MSG_UDP_TUNNEL) {
+                        handleIncomingVoicePacket(payload);
+                    }
                 }
             }
         } catch (Throwable t) {
@@ -237,55 +315,101 @@ public final class VoiceManager {
 
     private static byte[] buildVersionPayload() throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        // Field 1: version (varint) = (1 << 16) | (4 << 8) | 0
         writeTag(out, 1, 0);
-        writeVarint(out, (1L << 16) | (4L << 8));
-        // Field 2: release (string)
+        writeProtoVarint(out, (1L << 16) | (4L << 8));
         writeString(out, 2, "MojoLauncher-Voice");
-        // Field 3: os (string)
         writeString(out, 3, "Android");
         return out.toByteArray();
     }
 
     private static byte[] buildAuthenticatePayload(String username, String password) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        // Field 1: username (string)
         writeString(out, 1, username);
-        // Field 2: password (string)
         if (password != null && !password.isEmpty()) {
             writeString(out, 2, password);
         }
-        // Field 5: opus (bool = true)
         writeTag(out, 5, 0);
-        writeVarint(out, 1);
+        writeProtoVarint(out, 1);
         return out.toByteArray();
     }
 
     private static byte[] buildPingPayload() throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        // Field 1: timestamp (varint)
         writeTag(out, 1, 0);
-        writeVarint(out, System.currentTimeMillis());
+        writeProtoVarint(out, System.currentTimeMillis());
         return out.toByteArray();
     }
 
     private static void writeTag(ByteArrayOutputStream out, int fieldNumber, int wireType) {
-        writeVarint(out, ((long) fieldNumber << 3) | wireType);
+        writeProtoVarint(out, ((long) fieldNumber << 3) | wireType);
     }
 
     private static void writeString(ByteArrayOutputStream out, int fieldNumber, String value) throws IOException {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
         writeTag(out, fieldNumber, 2);
-        writeVarint(out, bytes.length);
+        writeProtoVarint(out, bytes.length);
         out.write(bytes);
     }
 
-    private static void writeVarint(ByteArrayOutputStream out, long value) {
+    private static void writeProtoVarint(ByteArrayOutputStream out, long value) {
         while ((value & ~0x7FL) != 0) {
             out.write((int) ((value & 0x7FL) | 0x80L));
             value >>>= 7;
         }
         out.write((int) value);
+    }
+
+    // Mumble's custom varint encoding used inside UDPTunnel voice packets
+    private static void writeMumbleVarint(ByteArrayOutputStream out, long i) {
+        if (i < 0x80) {
+            out.write((int) i);
+        } else if (i < 0x4000) {
+            out.write((int) ((i >> 8) | 0x80));
+            out.write((int) (i & 0xFF));
+        } else if (i < 0x200000) {
+            out.write((int) ((i >> 16) | 0xC0));
+            out.write((int) ((i >> 8) & 0xFF));
+            out.write((int) (i & 0xFF));
+        } else if (i < 0x10000000) {
+            out.write((int) ((i >> 24) | 0xE0));
+            out.write((int) ((i >> 16) & 0xFF));
+            out.write((int) ((i >> 8) & 0xFF));
+            out.write((int) (i & 0xFF));
+        } else {
+            out.write(0xF0);
+            out.write((int) ((i >> 24) & 0xFF));
+            out.write((int) ((i >> 16) & 0xFF));
+            out.write((int) ((i >> 8) & 0xFF));
+            out.write((int) (i & 0xFF));
+        }
+    }
+
+    private static long[] readMumbleVarint(byte[] data, int pos) {
+        int v = data[pos++] & 0xFF;
+        if ((v & 0x80) == 0) {
+            return new long[]{v, pos};
+        } else if ((v & 0xC0) == 0x80) {
+            long val = ((long) (v & 0x3F) << 8) | (data[pos++] & 0xFF);
+            return new long[]{val, pos};
+        } else if ((v & 0xE0) == 0xC0) {
+            long val = ((long) (v & 0x1F) << 16) | ((data[pos++] & 0xFF) << 8) | (data[pos++] & 0xFF);
+            return new long[]{val, pos};
+        } else if ((v & 0xF0) == 0xE0) {
+            long val = ((long) (v & 0x0F) << 24) | ((data[pos++] & 0xFF) << 16) | ((data[pos++] & 0xFF) << 8) | (data[pos++] & 0xFF);
+            return new long[]{val, pos};
+        } else {
+            long val = ((long) (data[pos++] & 0xFF) << 24) | ((data[pos++] & 0xFF) << 16) | ((data[pos++] & 0xFF) << 8) | (data[pos++] & 0xFF);
+            return new long[]{val, pos};
+        }
+    }
+
+    private static int skipMumbleVarint(byte[] data, int pos) {
+        int v = data[pos] & 0xFF;
+        if ((v & 0x80) == 0) return pos + 1;
+        if ((v & 0xC0) == 0x80) return pos + 2;
+        if ((v & 0xE0) == 0xC0) return pos + 3;
+        if ((v & 0xF0) == 0xE0) return pos + 4;
+        return pos + 5;
     }
 
     private static void closeSocketQuietly() {
@@ -354,6 +478,9 @@ public final class VoiceManager {
             }
             audioTrack = null;
         }
+
+        opusEncoder = null;
+        opusDecoder = null;
 
         Log.i(TAG, "VoiceManager disconnected and audio/network resources released.");
     }
