@@ -8,7 +8,17 @@ import android.media.AudioTrack;
 import android.media.MediaRecorder;
 import android.util.Log;
 
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.net.InetSocketAddress;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.concurrent.atomic.AtomicBoolean;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 public final class VoiceManager {
     private static final String TAG = "VoiceManager";
@@ -24,6 +34,11 @@ public final class VoiceManager {
     private static AudioRecord audioRecord;
     private static AudioTrack audioTrack;
     private static Thread captureThread;
+    private static Thread networkThread;
+
+    private static SSLSocket sslSocket;
+    private static DataOutputStream outStream;
+    private static DataInputStream inStream;
 
     private VoiceManager() {
         // Prevent instantiation
@@ -48,7 +63,12 @@ public final class VoiceManager {
         return isConnected.get();
     }
 
-    public static synchronized void connect(Context context, String host, int port, String username) {
+    // Overload so older calls without password still compile
+    public static void connect(Context context, String host, int port, String username) {
+        connect(context, host, port, username, "");
+    }
+
+    public static synchronized void connect(Context context, String host, int port, String username, String password) {
         if (isConnected.get()) {
             Log.w(TAG, "Already connected.");
             return;
@@ -93,7 +113,12 @@ public final class VoiceManager {
             }
 
             isConnected.set(true);
-            Log.i(TAG, "VoiceManager initialized for " + host + ":" + port + " as " + username);
+            Log.i(TAG, "VoiceManager starting TLS connection to " + host + ":" + port + " as " + username);
+
+            // Background thread for Mumble TLS socket connection
+            final String safePassword = password == null ? "" : password;
+            networkThread = new Thread(() -> openTlsSocket(host, port, username, safePassword), "VoiceNetworkThread");
+            networkThread.start();
 
             if (audioRecord != null) {
                 final int bufferSize = Math.max(minInBuf, 1920);
@@ -102,7 +127,7 @@ public final class VoiceManager {
                     while (isConnected.get() && audioRecord != null) {
                         int read = audioRecord.read(buffer, 0, buffer.length);
                         if (read > 0 && !isMuted.get()) {
-                            // Encoded voice packet transmission hook goes here
+                            // Opus-encoded Mumble UDP/TCP voice packet hook goes here
                         }
                     }
                 }, "VoiceCaptureThread");
@@ -117,9 +142,82 @@ public final class VoiceManager {
         }
     }
 
+    private static void openTlsSocket(String host, int port, String username, String password) {
+        try {
+            // Trust self-signed certs used by default mumble-server installations
+            TrustManager[] trustAllCerts = new TrustManager[]{
+                new X509TrustManager() {
+                    @Override
+                    public void checkClientTrusted(X509Certificate[] chain, String authType) {}
+
+                    @Override
+                    public void checkServerTrusted(X509Certificate[] chain, String authType) {}
+
+                    @Override
+                    public X509Certificate[] getAcceptedIssuers() {
+                        return new X509Certificate[0];
+                    }
+                }
+            };
+
+            SSLContext sslContext = SSLContext.getInstance("TLS");
+            sslContext.init(null, trustAllCerts, new SecureRandom());
+
+            SSLSocket socket = (SSLSocket) sslContext.getSocketFactory().createSocket();
+            socket.connect(new InetSocketAddress(host, port), 8000);
+            socket.startHandshake();
+
+            sslSocket = socket;
+            outStream = new DataOutputStream(socket.getOutputStream());
+            inStream = new DataInputStream(socket.getInputStream());
+
+            Log.i(TAG, "TLS handshake succeeded with Mumble server " + host + ":" + port
+                    + " (user=" + username + ", hasPassword=" + (!password.isEmpty()) + ")");
+
+            // Keep connection alive reading Mumble control packets until disconnected
+            while (isConnected.get() && !socket.isClosed()) {
+                int msgType = inStream.readUnsignedShort();
+                int msgLen = inStream.readInt();
+                if (msgLen > 0 && msgLen < 1024 * 1024) {
+                    byte[] payload = new byte[msgLen];
+                    inStream.readFully(payload);
+                    Log.d(TAG, "Received Mumble packet type=" + msgType + " len=" + msgLen);
+                }
+            }
+        } catch (Throwable t) {
+            if (isConnected.get()) {
+                Log.e(TAG, "Mumble TLS connection error: " + t.getMessage(), t);
+            }
+        } finally {
+            closeSocketQuietly();
+        }
+    }
+
+    private static void closeSocketQuietly() {
+        if (inStream != null) {
+            try { inStream.close(); } catch (Throwable ignored) {}
+            inStream = null;
+        }
+        if (outStream != null) {
+            try { outStream.close(); } catch (Throwable ignored) {}
+            outStream = null;
+        }
+        if (sslSocket != null) {
+            try { sslSocket.close(); } catch (Throwable ignored) {}
+            sslSocket = null;
+        }
+    }
+
     public static synchronized void disconnect() {
         isConnected.set(false);
         isMuted.set(true);
+
+        closeSocketQuietly();
+
+        if (networkThread != null) {
+            networkThread.interrupt();
+            networkThread = null;
+        }
 
         if (captureThread != null) {
             try {
@@ -157,6 +255,6 @@ public final class VoiceManager {
             audioTrack = null;
         }
 
-        Log.i(TAG, "VoiceManager disconnected and audio resources released.");
+        Log.i(TAG, "VoiceManager disconnected and audio/network resources released.");
     }
 }
