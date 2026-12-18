@@ -1,6 +1,6 @@
 package git.artdeell.mojo.game;
 
-
+import git.artdeell.mojo.voice.VoiceManager;
 import static git.artdeell.mojo.Tools.dialogForceClose;
 import static git.artdeell.mojo.game.platform.Platform.PLATFORM;
 import static git.artdeell.mojo.prefs.LauncherPreferences.PREF_ENABLE_GYRO;
@@ -362,6 +362,7 @@ public class GameActivity extends BaseActivity implements ControlButtonMenuListe
 
     @Override
     protected void onDestroy() {
+        VoiceManager.disconnect();
         super.onDestroy();
         ContextExecutor.clearActivity();
     }
