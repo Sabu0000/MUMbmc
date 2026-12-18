@@ -318,7 +318,15 @@ public class GameActivity extends BaseActivity implements ControlButtonMenuListe
                 .putString("voice_pass", pass)
                 .apply();
 
-            VoiceManager.connect(GameActivity.this, ip, port, "Player", pass);
+            String mcUser = "Player";
+try {
+    git.artdeell.mojo.value.MinecraftAccount acc = git.artdeell.mojo.PojavProfile.getCurrentProfileContent(GameActivity.this, null);
+    if (acc != null && acc.username != null && !acc.username.isEmpty()) {
+        mcUser = acc.username;
+    }
+} catch (Throwable ignored) {}
+VoiceManager.connect(GameActivity.this, ip, port, mcUser, pass);
+
             VoiceManager.setMuted(false);
             Toast.makeText(GameActivity.this, "Voice Mic: ON (" + ip + ":" + port + ")", Toast.LENGTH_SHORT).show();
         })
