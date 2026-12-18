@@ -318,7 +318,7 @@ public class GameActivity extends BaseActivity implements ControlButtonMenuListe
                 .putString("voice_pass", pass)
                 .apply();
 
-            VoiceManager.connect(GameActivity.this, ip, port, "Player");
+            VoiceManager.connect(GameActivity.this, ip, port, "Player", pass);
             VoiceManager.setMuted(false);
             Toast.makeText(GameActivity.this, "Voice Mic: ON (" + ip + ":" + port + ")", Toast.LENGTH_SHORT).show();
         })
