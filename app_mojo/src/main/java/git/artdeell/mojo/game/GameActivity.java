@@ -8,6 +8,13 @@ import static git.artdeell.mojo.prefs.LauncherPreferences.PREF_SUSTAINED_PERFORM
 import static git.artdeell.mojo.prefs.LauncherPreferences.PREF_USE_ALTERNATE_SURFACE;
 import static git.artdeell.mojo.prefs.LauncherPreferences.PREF_VIRTUAL_MOUSE_START;
 import static git.artdeell.mojo.prefs.LauncherPreferences.PREF_ZINK_PREFER_SYSTEM_DRIVER;
+import android.Manifest;
+import android.app.AlertDialog;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.text.InputType;
+import android.widget.EditText;
+import android.widget.LinearLayout;
 
 import android.app.Activity;
 import android.app.AlertDialog;
