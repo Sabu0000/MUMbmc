@@ -320,8 +320,8 @@ public class GameActivity extends BaseActivity implements ControlButtonMenuListe
 
             String mcUser = "Player_" + (1000 + new java.util.Random().nextInt(9000));
 try {
-    Account acc = Accounts.getCurrentAccount();
-    if (acc != null && acc.username != null && !acc.username.isEmpty()) {
+    Account acc = Accounts.getCurrent();
+    if (acc != null && acc.username != null && !acc.username.isEmpty() && !"0".equals(acc.username)) {
         mcUser = acc.username;
     }
 } catch (Throwable ignored) {}
