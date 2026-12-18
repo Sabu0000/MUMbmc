@@ -136,7 +136,10 @@ public final class VoiceManager {
                     .setBufferSizeInBytes(minPlayBuf * 2)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build();
-        private static boolean isMuted = true;
+            
+        }
+    }
+    private static boolean isMuted = true;
 
 public static void toggleMute() {
     isMuted = !isMuted;
@@ -145,7 +148,5 @@ public static void toggleMute() {
 public static boolean isMuted() {
     return isMuted;
 }
-            
-        }
-    }
+    
 }
