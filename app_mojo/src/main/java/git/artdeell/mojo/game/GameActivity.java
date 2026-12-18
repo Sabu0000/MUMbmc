@@ -259,9 +259,66 @@ public class GameActivity extends BaseActivity implements ControlButtonMenuListe
                      case 3: openQuickSettings(); break;
                      case 4: openCustomControls(); break;
                      case 5:
-                             VoiceManager.toggleMute();
-                             Toast.makeText(GameActivity.this, VoiceManager.isMuted() ? "Voice Mic: MUTED" : "Voice Mic: ON", Toast.LENGTH_SHORT).show();
-                             break;
+    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1001);
+        Toast.makeText(GameActivity.this, "Grant Microphone permission, then tap again", Toast.LENGTH_SHORT).show();
+        break;
+    }
+
+    if (VoiceManager.isConnected()) {
+        VoiceManager.toggleMute();
+        Toast.makeText(GameActivity.this, VoiceManager.isMuted() ? "Voice Mic: MUTED" : "Voice Mic: ON", Toast.LENGTH_SHORT).show();
+        break;
+    }
+
+    SharedPreferences prefs = getSharedPreferences("voice_prefs", MODE_PRIVATE);
+    LinearLayout layout = new LinearLayout(GameActivity.this);
+    layout.setOrientation(LinearLayout.VERTICAL);
+    layout.setPadding(48, 24, 48, 8);
+
+    EditText ipInput = new EditText(GameActivity.this);
+    ipInput.setHint("Server IP (e.g. 172.198.152.26)");
+    ipInput.setText(prefs.getString("voice_ip", "172.198.152.26"));
+    layout.addView(ipInput);
+
+    EditText portInput = new EditText(GameActivity.this);
+    portInput.setHint("Port (default 64738)");
+    portInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+    portInput.setText(prefs.getString("voice_port", "64738"));
+    layout.addView(portInput);
+
+    EditText passInput = new EditText(GameActivity.this);
+    passInput.setHint("Password (optional)");
+    passInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+    passInput.setText(prefs.getString("voice_pass", ""));
+    layout.addView(passInput);
+
+    new AlertDialog.Builder(GameActivity.this)
+        .setTitle("Voice Server Connection")
+        .setView(layout)
+        .setPositiveButton("Connect", (dialog, which) -> {
+            String ip = ipInput.getText().toString().trim();
+            String portStr = portInput.getText().toString().trim();
+            String pass = passInput.getText().toString();
+            int port = 64738;
+            try {
+                if (!portStr.isEmpty()) port = Integer.parseInt(portStr);
+            } catch (NumberFormatException ignored) {}
+
+            prefs.edit()
+                .putString("voice_ip", ip)
+                .putString("voice_port", String.valueOf(port))
+                .putString("voice_pass", pass)
+                .apply();
+
+            VoiceManager.connect(GameActivity.this, ip, port, "Player");
+            VoiceManager.setMuted(false);
+            Toast.makeText(GameActivity.this, "Voice Mic: ON (" + ip + ":" + port + ")", Toast.LENGTH_SHORT).show();
+        })
+        .setNegativeButton("Cancel", null)
+        .show();
+    break;
+
 
                         
                     
